@@ -12,7 +12,15 @@ class Scheduler:
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
-        self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
+        if getattr(config, "cpp_block_manager", False):
+            from nanovllm.engine.cpp_block_manager import CppBlockManager
+            self.block_manager = CppBlockManager(
+                config.num_kvcache_blocks, config.kvcache_block_size,
+                lru_k=getattr(config, "lru_k", 1),
+                policy=getattr(config, "evict_policy", 2),
+            )
+        else:
+            self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
 

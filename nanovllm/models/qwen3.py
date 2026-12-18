@@ -5,6 +5,14 @@ from transformers import Qwen3Config
 
 from nanovllm.layers.activation import SiluAndMul
 from nanovllm.layers.attention import Attention
+import os as _os
+
+
+def _make_attention(num_heads, head_dim, scale, num_kv_heads):
+    if _os.environ.get("NANOVLLM_INT8_KV", "0") == "1":
+        from nanovllm.layers.int8_kv_attention import Int8Attention
+        return Int8Attention(num_heads, head_dim, scale, num_kv_heads)
+    return Attention(num_heads, head_dim, scale, num_kv_heads)
 from nanovllm.layers.layernorm import RMSNorm
 from nanovllm.layers.linear import QKVParallelLinear, MergedColumnParallelLinear, RowParallelLinear
 from nanovllm.layers.rotary_embedding import get_rope
@@ -59,7 +67,7 @@ class Qwen3Attention(nn.Module):
             max_position=max_position,
             base=rope_theta,
         )
-        self.attn = Attention(
+        self.attn = _make_attention(
             self.num_heads,
             self.head_dim,
             self.scaling,

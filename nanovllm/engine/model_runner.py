@@ -109,10 +109,25 @@ class ModelRunner:
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
-        config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
-        assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
+        kv_itemsize = 1 if getattr(config, "int8_kv", False) else hf_config.dtype.itemsize
+        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * kv_itemsize
+        # 原公式假设独占整卡：total*util - used。共享 GPU 上 used 含他人显存，
+        # 会算出负数。这里改为以"本进程当前占用"为基准，按 free 预留激活峰值：
+        #   budget = free - (peak - current) - total*(1-util)
+        # 独占卡时两种公式近似等价；共享卡时更稳健。
+        activation_reserve = max(0, peak - current)
+        reserved_other = total * (1 - config.gpu_memory_utilization)
+        budget = free - activation_reserve - reserved_other
+        config.num_kvcache_blocks = int(budget) // block_bytes
+        if config.num_kvcache_blocks <= 0:
+            raise RuntimeError(
+                f"Not enough GPU memory for KV cache: free={free/1024**3:.2f}GB, "
+                f"activation_reserve={activation_reserve/1024**3:.2f}GB, "
+                f"reserved={reserved_other/1024**3:.2f}GB, block_bytes={block_bytes/1024**2:.1f}MB. "
+                f"Try a less-occupied GPU or lower gpu_memory_utilization."
+            )
+        kv_dtype = torch.int8 if getattr(config, "int8_kv", False) else hf_config.dtype
+        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim, dtype=kv_dtype)
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):

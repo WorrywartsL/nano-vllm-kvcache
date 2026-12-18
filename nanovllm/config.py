@@ -16,6 +16,10 @@ class Config:
     eos: int = -1
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
+    cpp_block_manager: bool = False
+    lru_k: int = 1
+    evict_policy: int = 2  # 0=FIFO, 1=LRU, 2=LRU-K
+    int8_kv: bool = False  # 用 int8 存 KV cache（decode 走自研 Triton kernel）
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
