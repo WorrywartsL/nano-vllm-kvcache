@@ -1,3 +1,25 @@
+# nano-vllm-kvcache · Work in progress
+
+This project studies prefix reuse and block eviction in [nano-vLLM](https://github.com/GeeeekExplorer/nano-vllm/tree/bb823b3e06983d71485a8e1f23715ebd87d98ef8). The baseline preserves the upstream MIT license and history. The question is whether eviction policy changes the **usable prefix length** enough to justify its CPU cost.
+
+- `csrc/`: block allocator, eviction policies, block trie and Python bindings.
+- `nanovllm/engine/cpp_block_manager.py`: the optional C++ runtime still uses Python hash lookup. The block trie is not the active index.
+- `benchmarks/sim_eviction.py`: trace replay, not a GPU speed measurement. Model paths in the experiment scripts are examples; supply your own weights.
+
+**Known limitations:** LRU-2 does not consistently prefer evicting single-use blocks. New allocations may be counted twice across the Python/C++ boundary. The legacy FIFO policy uses release time. Historical results for these policies and INT8 are not validated here.
+
+## CPU-only check (C++17)
+
+```sh
+cmake -S . -B build -DBUILD_TESTS=ON
+cmake --build build --target test_eviction
+./build/test_eviction
+```
+
+## Upstream README
+
+The install command, benchmarks and badges below refer to the original project, not results from this extension.
+
 <p align="center">
 <img width="300" src="assets/logo.png">
 </p>
