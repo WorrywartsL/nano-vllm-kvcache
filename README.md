@@ -2,19 +2,27 @@
 
 This project studies prefix reuse and block eviction in [nano-vLLM](https://github.com/GeeeekExplorer/nano-vllm/tree/bb823b3e06983d71485a8e1f23715ebd87d98ef8). The baseline preserves the upstream MIT license and history. The question is whether eviction policy changes the **usable prefix length** enough to justify its CPU cost.
 
-- `csrc/`: block allocator, eviction policies, block trie and Python bindings.
-- `nanovllm/engine/cpp_block_manager.py`: the optional C++ runtime still uses Python hash lookup. The block trie is not the active index.
-- `benchmarks/sim_eviction.py`: trace replay, not a GPU speed measurement. Model paths in the experiment scripts are examples; supply your own weights.
+## What changed
 
-**Known limitations:** LRU-2 does not consistently prefer evicting single-use blocks. New allocations may be counted twice across the Python/C++ boundary. The legacy FIFO policy uses release time. Historical results for these policies and INT8 are not validated here.
+- **Eviction.** LRU-K prioritizes blocks with fewer than K accesses. Among these, the earliest first access wins. New allocations record one access across Python and C++.
+- **Admission.** Reusing an idle prefix consumes a reclaimable slot. The manager protects live blocks and clears stale hash entries when recycling storage.
+- **Scheduling.** `prefix_window=1` preserves FCFS. Larger windows prefer admissible requests with more cached blocks, breaking ties by queue order. Ranking stops at partial or preempted requests. Only the first request in a batch can start a chunk that exceeds the remaining token budget.
 
-## CPU-only check (C++17)
+The active index uses chained hashes. The C++ block trie is experimental. Window size alone does not bound waiting time. The legacy FIFO policy uses release time.
 
-```sh
-cmake -S . -B build -DBUILD_TESTS=ON
-cmake --build build --target test_eviction
-./build/test_eviction
+## CPU checks and replay
+
+Run from the repository root on Linux with Bash, g++ (C++17), Python 3.10 with headers, NumPy, pybind11 headers (standalone or bundled with PyTorch), and either Python xxhash or system libxxhash.so.0. Set `PYTHON` to select the interpreter for the binding checks.
+
+```bash
+bash scripts/check-lab11.sh
+bash scripts/check-lab12.sh --budget --lifecycle
+python3 -B tests/test_request_replay.py
+bash scripts/check-lab12.sh --serial
+bash scripts/check-prefix.sh --lpm
 ```
+
+[Request replay](docs/request_replay.md) tracks active references. The separate serial benchmark runs the C++ manager with 6, 7 and 8 blocks. Each of 16 requests contains two complete prefix blocks and one unique tail token. On the synthetic `AABBCDEFGHIJABAB` trace, LRU and LRU-2 both reused 2,048 prefix tokens at capacity 6. At capacity 7, LRU reused 2,048 and LRU-2 reused 3,072 of 8,192 eligible tokens. These counts do not measure GPU throughput or first-token latency.
 
 ## Upstream README
 

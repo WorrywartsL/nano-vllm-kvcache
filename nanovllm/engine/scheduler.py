@@ -1,4 +1,5 @@
 from collections import deque
+from itertools import islice
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
@@ -23,6 +24,9 @@ class Scheduler:
             self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+        self.prefix_window = getattr(config, "prefix_window", 1)
+        if self.prefix_window < 1:
+            raise ValueError("prefix_window must be positive")
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -30,18 +34,49 @@ class Scheduler:
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 
+    def probe_prefix(self, seq: Sequence) -> int:
+        """Return reusable blocks or -1 for no capacity. Never retain or touch."""
+        return self.block_manager.can_allocate(seq)
+
+    def _prefill_index(self, remaining: int, first: bool) -> int:
+        """Return a waiting index without mutating requests or the queue.
+
+        Rank fresh requests by reusable blocks, keeping the earliest tie.
+        Fall back to index zero for the normal admission checks.
+        """
+        choose_index = 0
+        maxhit = -1
+        for i, seq in enumerate(islice(self.waiting, self.prefix_window)):
+            # Never cross a partial prefill or a preempted decode, even if full.
+            if seq.block_table or seq.num_completion_tokens:
+                break
+            hits = self.probe_prefix(seq)
+            if hits == -1:
+                continue
+            num_compute = seq.num_tokens - hits * self.block_size
+            if not first and num_compute > remaining:
+                continue
+            if hits > maxhit:
+                maxhit = hits
+                choose_index = i
+        return choose_index
+
     def schedule(self) -> tuple[list[Sequence], bool]:
         scheduled_seqs = []
         num_batched_tokens = 0
 
         # prefill
         while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
-            seq = self.waiting[0]
             remaining = self.max_num_batched_tokens - num_batched_tokens
             if remaining == 0:
                 break
+            head = self.waiting[0]
+            index = 0
+            if self.prefix_window > 1 and not head.block_table and not head.num_completion_tokens:
+                index = self._prefill_index(remaining, not scheduled_seqs)
+            seq = self.waiting[index]
             if not seq.block_table:
-                num_cached_blocks = self.block_manager.can_allocate(seq)
+                num_cached_blocks = self.probe_prefix(seq)
                 if num_cached_blocks == -1:
                     break
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
@@ -55,8 +90,12 @@ class Scheduler:
             num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
                 seq.status = SequenceStatus.RUNNING
-                self.waiting.popleft()
+                del self.waiting[index]
                 self.running.append(seq)
+            elif index:
+                # Resume this chunk first without reordering other waiters.
+                del self.waiting[index]
+                self.waiting.appendleft(seq)
             scheduled_seqs.append(seq)
 
         if scheduled_seqs:

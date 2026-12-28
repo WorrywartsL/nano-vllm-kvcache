@@ -98,12 +98,37 @@ static void TestEvictMultiple() {
   assert(ev[0] == ids[0] && ev[1] == ids[1] && ev[2] == ids[2]);
 }
 
+static void TestEvictLRU3() {
+  BlockAllocator a(4,2);
+  LRUKPolicy p(a, 3, EvictPolicy::LRU_K);
+  int32_t x = MakeCached(a);  // 3 times.
+  int32_t y = MakeCached(a);  // 2 times.
+  int32_t z = MakeCached(a);  // 1 times.
+  // A : [1,2,3]  HOT
+  // B : [4,6]    COOL
+  // C : [5]      COOL
+  // evict :  B C A
+  p.Touch(x);
+  p.Touch(x);
+  p.Touch(x);
+  p.Touch(y);
+  p.Touch(z);
+  p.Touch(y);
+
+  bool ok = false;
+  auto ev = p.Evict(3, ok);
+  assert(ok && ev.size() == 3);
+  assert(ev[0] == y &&
+       ev[1] ==  z &&
+       ev[2] == x);
+}
 int main() {
   TestFIFO();
   TestLRU();
   TestLRUK();
   TestSkipReferenced();
   TestEvictMultiple();
+  TestEvictLRU3();
   std::printf("all eviction tests passed\n");
   return 0;
 }
