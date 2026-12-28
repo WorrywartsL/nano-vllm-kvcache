@@ -16,6 +16,13 @@
     仍然有效，可被后续请求命中复用。
   - 只有当空间不足、需要新块时才触发淘汰（按策略选一个 ref==0 的块回收），
     并同步删除 Python 侧指向它的 hash。
+
+簿记守恒（D2 重点）：
+  - Python 视图 free_block_ids（真正空闲）+ used_block_ids（在用 + ref==0 缓存）
+    之和恒等于 num_blocks，且与 C++ runtime 的 num_free / num_used 一致。
+  - 任何会回收缓存块的入口（_alloc_one / evict_blocks）都必须经由
+    _apply_evicted 同步：删除失效 hash、清空块内容、移出 used、加入 free。
+    不要在别处直接调用 self.rt.evict，否则 Python 簿记会与 C++ 脱节。
 """
 
 from __future__ import annotations
@@ -75,23 +82,50 @@ class CppBlockManager(BlockManager):
         h.update(np.array(token_ids).tobytes())
         return h.intdigest()
 
+    def _apply_evicted(self, freed: list[int]) -> None:
+        """把 C++ 已回收的块同步回 Python 视图。
+
+        C++ Evict 已经把块 recycle 到 free list（ref==0、hash 清空）。这里补上
+        Python 侧：删除指向该块的旧前缀 hash、清空本地块内容、从 used 移入 free。
+        只有经管层入口（_alloc_one / evict_blocks）可调用，保证 free+used 守恒且
+        hash_to_block_id 不残留失效映射（新块复用同一物理 id 时不会错误命中旧前缀）。
+        """
+        for bid in freed:
+            blk = self.blocks[bid]
+            if blk.hash != -1 and self.hash_to_block_id.get(blk.hash) == bid:
+                del self.hash_to_block_id[blk.hash]
+            blk.hash = -1
+            blk.token_ids = []
+            self.used_block_ids.discard(bid)
+            self.free_block_ids.add(bid)
+            self.evictions += 1
+
+    def evict_blocks(self, need: int) -> list[int]:
+        """淘汰 need 个 ref==0 缓存块并同步 Python 簿记，返回实际回收的块 id。
+
+        供测试 / 基准复用。注意：会改变状态，禁止在 can_allocate 只读探测里调用。
+        """
+        freed = self.rt.evict(need)
+        self._apply_evicted(freed)
+        return freed
+
     def _alloc_one(self) -> int:
         # 优先用真正空闲块；不够则触发 C++ 淘汰（策略选择 ref==0 的缓存块）。
         if not self.free_block_ids:
             freed = self.rt.evict(1)
-            for bid in freed:
-                # 淘汰的块其前缀内容失效，删除对应 hash
-                blk = self.blocks[bid]
-                if blk.hash != -1 and self.hash_to_block_id.get(blk.hash) == bid:
-                    del self.hash_to_block_id[blk.hash]
-                self.used_block_ids.discard(bid)
-                self.free_block_ids.add(bid)
-                self.evictions += 1
+            self._apply_evicted(freed)
+            if not self.free_block_ids:
+                # 失败路径：没有可淘汰的缓存块（全部 ref>0）。理论上 can_allocate /
+                # can_append 已挡住，这里给出明确报错而不是让 C++ 抛模糊异常。
+                raise RuntimeError(
+                    "KV cache full: no evictable block; caller should have "
+                    "checked can_allocate / can_append first"
+                )
         ids = self.rt.allocate_blocks(1)
         block_id = ids[0]
         block = self.blocks[block_id]
         block.reset()
-        self.rt.touch(block_id)   # 新分配的块记录当前访问时间（否则 LRU 会当作最旧）
+        # AllocateBlocks already records one access per new block.
         self.free_block_ids.discard(block_id)
         self.used_block_ids.add(block_id)
         return block_id
@@ -99,7 +133,7 @@ class CppBlockManager(BlockManager):
     def can_allocate(self, seq: Sequence) -> int:
         h = -1
         num_cached_blocks = 0
-        num_new_blocks = seq.num_blocks
+        required_capacity = seq.num_blocks
         for i in range(seq.num_blocks - 1):
             token_ids = seq.block(i)
             h = self.compute_hash(token_ids, h)
@@ -107,10 +141,12 @@ class CppBlockManager(BlockManager):
             if block_id == -1 or self.blocks[block_id].token_ids != token_ids:
                 break
             num_cached_blocks += 1
-            if block_id in self.used_block_ids:
-                num_new_blocks -= 1  # 已存在（在用或缓存），可直接复用/retain
+            # Idle hits consume an evictable slot when retained. Only live hits
+            # are already excluded from the allocator's available capacity.
+            if self.blocks[block_id].ref_count > 0:
+                required_capacity -= 1
         # 可分配量 = 真正空闲 + 可淘汰缓存块
-        if self.rt.num_allocatable() < num_new_blocks:
+        if self.rt.num_allocatable() < required_capacity:
             return -1
         return num_cached_blocks
 
