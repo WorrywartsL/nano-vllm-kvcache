@@ -4,7 +4,7 @@
 #include <deque>
 #include <unordered_map>
 #include <vector>
-
+#include <utility>
 #include "block_allocator.h"
 
 namespace kvrt {
@@ -17,10 +17,11 @@ enum class EvictPolicy { FIFO = 0, LRU = 1, LRU_K = 2 };
 //   LRU   : evict the block whose most recent access is oldest.
 //   LRU_K : evict the block whose K-th most recent access is oldest
 //           (falls back to the oldest known access when fewer than K exist).
-//           K == 1 degenerates to LRU.
+//           Evict blocks with fewer than K accesses first. K=1 is LRU.
 //
 // Only unreferenced (ref_count == 0) blocks are ever evicted.
 class LRUKPolicy {
+  using EvictionKey = std::pair<int32_t, int64_t>;
  public:
   // history_capacity: number of timestamps to keep per block. For LRU_K,
   // history_capacity should be >= k.
@@ -42,7 +43,7 @@ class LRUKPolicy {
   int k() const { return k_; }
 
  private:
-  int64_t OrderKey(int32_t block_id) const;
+  EvictionKey OrderKey(int32_t block_id) const;
   void Forget(int32_t block_id);
 
   BlockAllocator& allocator_;

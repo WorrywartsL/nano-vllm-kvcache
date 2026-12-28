@@ -29,30 +29,29 @@ void LRUKPolicy::Forget(int32_t block_id) {
   released_at_.erase(block_id);
 }
 
-int64_t LRUKPolicy::OrderKey(int32_t block_id) const {
+LRUKPolicy::EvictionKey LRUKPolicy::OrderKey(int32_t block_id) const {
   switch (policy_) {
     case EvictPolicy::FIFO: {
       auto it = released_at_.find(block_id);
-      return it == released_at_.end() ? 0 : it->second;
+      return {1,it == released_at_.end() ? 0 : it->second};
     }
     case EvictPolicy::LRU: {
       auto it = history_.find(block_id);
-      return (it == history_.end() || it->second.empty()) ? 0
-                                                          : it->second.back();
+      return {1,(it == history_.end() || it->second.empty()) ? 0
+                                                          : it->second.back()};
     }
     case EvictPolicy::LRU_K: {
       auto it = history_.find(block_id);
-      if (it == history_.end() || it->second.empty()) return 0;
+      if (it == history_.end() || it->second.empty()) return {0,0};
       const auto& dq = it->second;
       // K-th most recent: if we have >= k samples, it's dq[size-k];
       // otherwise the oldest available (front).
-      size_t idx = dq.size() >= static_cast<size_t>(k_)
-                       ? dq.size() - static_cast<size_t>(k_)
-                       : 0;
-      return dq[idx];
+      bool has_k = dq.size() >= static_cast<size_t>(k_);
+      size_t idx = has_k ? dq.size() - static_cast<size_t>(k_) : 0;
+      return {static_cast<int32_t>(has_k),dq[idx]};
     }
   }
-  return 0;
+  return {0,0};
 }
 
 std::vector<int32_t> LRUKPolicy::Evict(int32_t need, bool& ok) {
@@ -62,7 +61,7 @@ std::vector<int32_t> LRUKPolicy::Evict(int32_t need, bool& ok) {
     return evicted;
   }
 
-  std::vector<std::pair<int64_t, int32_t>> cands;
+  std::vector<std::pair<EvictionKey,int32_t>> cands;
   cands.reserve(allocator_.used_block_ids().size());
   for (int32_t bid : allocator_.used_block_ids()) {
     if (allocator_.block(bid).ref_count != 0) continue;
