@@ -20,6 +20,7 @@ class Config:
     lru_k: int = 1
     evict_policy: int = 2  # 0=FIFO, 1=LRU, 2=LRU-K
     int8_kv: bool = False  # 用 int8 存 KV cache（decode 走自研 Triton kernel）
+    prefix_window: int = 1  # FCFS by default
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
